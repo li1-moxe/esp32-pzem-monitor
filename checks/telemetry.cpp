@@ -1,8 +1,15 @@
 #include "telemetry.h"
+#include "relay.h"
 #include <cassert>
 #include <cstring>
 
 int main() {
+  assert(parseCommand("STATUS") == QUERY_RELAY);
+  assert(parseCommand("RELAY_OFF") == OPEN_CIRCUIT);
+  assert(parseCommand("RELAY_ON") == CLOSE_CIRCUIT);
+  assert(parseCommand("RELAY_TOGGLE") == INVALID_COMMAND);
+  assert(parseCommand(std::string("RELAY_ON\0?", 10)) == INVALID_COMMAND);
+  assert(parseCommand("") == INVALID_COMMAND);
   uint8_t data[20];
   Sample sample{1234, 230.5f, 1.234f, 275.4f, -5.2f, 123.456f};
   encodeSample(sample, 7234, data);

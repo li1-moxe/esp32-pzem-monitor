@@ -9,6 +9,7 @@
 #include <Wire.h>
 #include <RTClib.h>
 #include "telemetry.h"
+#include "relay.h"
 
 // ==================== ПИНЫ ====================
 #define PZEM_RX_PIN       16   // RX для PZEM (принимает от датчика)
@@ -30,7 +31,6 @@ BLECharacteristic* pTxCharacteristic = NULL;
 BLECharacteristic* pRxCharacteristic = NULL;
 BLE2902* subscription = nullptr;
 volatile bool deviceConnected = false;
-enum Command { QUERY_RELAY, OPEN_CIRCUIT };
 QueueHandle_t commands;
 
 // ==================== ДАТЧИКИ ====================
@@ -63,13 +63,8 @@ class MyServerCallbacks : public BLEServerCallbacks {
 
 class MyRxCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* characteristic) override {
-    String value = characteristic->getValue().c_str();
-    value.trim();
-    Command command;
-    // COM-NO: Bluetooth may only de-energize the coil. Closing is local.
-    if (value == "STATUS") command = QUERY_RELAY;
-    else if (value == "RELAY_OFF") command = OPEN_CIRCUIT;
-    else return;
+    Command command = parseCommand(characteristic->getValue());
+    if (command == INVALID_COMMAND) return;
     xQueueSend(commands, &command, 0);
   }
 };
@@ -186,6 +181,7 @@ void loop() {
   Command cmd;
   if (deviceConnected && xQueueReceive(commands, &cmd, 0) == pdTRUE) {
     if (cmd == OPEN_CIRCUIT) setRelay(false);
+    if (cmd == CLOSE_CIRCUIT) setRelay(true);
     reportRelay();
   }
 
