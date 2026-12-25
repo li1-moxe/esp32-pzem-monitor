@@ -1,0 +1,39 @@
+# === PlatformIO (кэш сборки, весит сотни МБ) ===
+.pio/
+.piolibdeps/
+libdeps/
+compile_commands.json
+
+# === VS Code (абсолютные пути вашего ПК) ===
+.vscode/c_cpp_properties.json
+.vscode/launch.json
+.vscode/settings.json
+
+# === Виртуальная среда Python ===
+.venv/
+venv/
+env/
+
+# === Артефакты сборки ===
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+build/
+
+# === Лишние папки из вашего проекта ===
+zzzzzzzdatasheetESP32/
+dАндроид-клиент/
+test/
+
+# === Секреты ===
+secrets.h
+*.key
+*.pem
+*.env
+
+# === ОС ===
+.DS_Store
+Thumbs.db
+desktop.ini
