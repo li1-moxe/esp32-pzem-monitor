@@ -8,6 +8,7 @@
 #include <DallasTemperature.h>
 #include <Wire.h>
 #include <RTClib.h>
+#include "telemetry.h"
 
 // ==================== ПИНЫ ====================
 #define PZEM_RX_PIN       16   // RX для PZEM (принимает от датчика)
@@ -27,7 +28,10 @@
 BLEServer* pServer = NULL;
 BLECharacteristic* pTxCharacteristic = NULL;
 BLECharacteristic* pRxCharacteristic = NULL;
-bool deviceConnected = false;
+BLE2902* subscription = nullptr;
+volatile bool deviceConnected = false;
+enum Command { QUERY_RELAY, OPEN_CIRCUIT };
+QueueHandle_t commands;
 
 // ==================== ДАТЧИКИ ====================
 PZEM004Tv30 pzem(Serial2, PZEM_RX_PIN, PZEM_TX_PIN);
@@ -40,70 +44,45 @@ bool relayState = false;           // false = выключено, true = вкл�
 #define RELAY_ACTIVE_LOW true      // Если реле активизируется по LOW (как у большинства модулей)
 #define BUTTON_DEBOUNCE_MS 50      // Антидребезг кнопки
 
-unsigned long lastButtonPress = 0;
-bool lastButtonState = HIGH;       // INPUT_PULLUP → по умолчанию HIGH
+constexpr unsigned HISTORY_SIZE = 20;
+Sample pending[HISTORY_SIZE];
+unsigned head = 0, count = 0;
 
-// ==================== БУФЕР ДАННЫХ ====================
-#define BUFFER_SIZE 20
-String dataBuffer[BUFFER_SIZE];
-int bufferIndex = 0;
-int bufferCount = 0;
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer*) override {
+    deviceConnected = true;
+  }
 
-void addToBuffer(String data) {
-  dataBuffer[bufferIndex] = data;
-  bufferIndex = (bufferIndex + 1) % BUFFER_SIZE;
-  if (bufferCount < BUFFER_SIZE) bufferCount++;
+  void onDisconnect(BLEServer* server) override {
+    deviceConnected = false;
+    subscription->setNotifications(false);
+    xQueueReset(commands);
+    server->startAdvertising();
+  }
+};
+
+class MyRxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* characteristic) override {
+    String value = characteristic->getValue().c_str();
+    value.trim();
+    Command command;
+    // COM-NO: Bluetooth may only de-energize the coil. Closing is local.
+    if (value == "STATUS") command = QUERY_RELAY;
+    else if (value == "RELAY_OFF") command = OPEN_CIRCUIT;
+    else return;
+    xQueueSend(commands, &command, 0);
+  }
+};
+
+bool subscribed() {
+  return deviceConnected && subscription->getNotifications();
 }
 
-void setRelay(bool state);
-
-// ==================== BLE КОЛЛБЭКИ ====================
-class MyServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* pServer) override {
-    deviceConnected = true;
-    Serial.println("Клиент подключён");
-    
-    // Отправляем буфер накопленных данных
-    if (bufferCount > 0) {
-      Serial.printf("Отправка буфера: %d записей\n", bufferCount);
-      for (int i = 0; i < bufferCount; i++) {
-        int idx = (bufferIndex - bufferCount + i + BUFFER_SIZE) % BUFFER_SIZE;
-        pTxCharacteristic->setValue(dataBuffer[idx].c_str());
-        pTxCharacteristic->notify();
-        delay(100);
-      }
-      bufferCount = 0;
-    }
-  }
-
-  void onDisconnect(BLEServer* pServer) override {
-    deviceConnected = false;
-    Serial.println("Клиент отключён");
-    pServer->startAdvertising();
-  }
-};
-
-// Коллбэк для получения команд с телефона (управление реле)
-class MyRxCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* pCharacteristic) override {
-    String value = pCharacteristic->getValue().c_str();
-    value.trim();
-    Serial.println("Получено с телефона: " + value);
-    
-    if (value == "RELAY_ON") {
-      setRelay(true);
-    } else if (value == "RELAY_OFF") {
-      setRelay(false);
-    } else if (value == "RELAY_TOGGLE") {
-      setRelay(!relayState);
-    } else if (value == "STATUS") {
-      // Отправить текущий статус
-      String status = "RELAY:" + String(relayState ? "ON" : "OFF");
-      pTxCharacteristic->setValue(status.c_str());
-      pTxCharacteristic->notify();
-    }
-  }
-};
+void reportRelay() {
+  if (!subscribed()) return;
+  pTxCharacteristic->setValue(relayState ? "RELAY:ON" : "RELAY:OFF");
+  pTxCharacteristic->notify();
+}
 
 // ==================== УПРАВЛЕНИЕ РЕЛЕ ====================
 void setRelay(bool state) {
@@ -118,33 +97,39 @@ void setRelay(bool state) {
 
 // ==================== ОБРАБОТКА ФИЗИЧЕСКОЙ КНОПКИ ====================
 void handleButton() {
-  bool currentButtonState = digitalRead(BUTTON_PIN);
-  
-  // Детектируем нажатие (переход HIGH → LOW)
-  if (currentButtonState == LOW && lastButtonState == HIGH) {
-    if (millis() - lastButtonPress > BUTTON_DEBOUNCE_MS) {
-      setRelay(!relayState);  // Переключаем реле
-      lastButtonPress = millis();
+  static int last = HIGH, stable = HIGH;
+  static uint32_t changed = 0;
+  int level = digitalRead(BUTTON_PIN);
+  if (level != last) {
+    last = level;
+    changed = millis();
+  }
+  if (level != stable && millis() - changed >= BUTTON_DEBOUNCE_MS) {
+    stable = level;
+    if (stable == LOW) {
+      setRelay(!relayState);
+      reportRelay();
     }
   }
-  
-  lastButtonState = currentButtonState;
 }
 
 // ==================== SETUP ====================
 void setup() {
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(RELAY_PIN, OUTPUT);
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n=== ESP32-PZEM Запуск ===");
 
   // --- Инициализация пинов ---
-  pinMode(RELAY_PIN, OUTPUT);
   setRelay(false);  // Реле выключено при старте
-  
+
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   // --- DS18B20 ---
   sensors.begin();
+  sensors.setWaitForConversion(false);
+  sensors.requestTemperatures();
   Serial.println("DS18B20 инициализирован");
 
   // --- RTC (I2C) ---
@@ -162,30 +147,34 @@ void setup() {
   // PZEM инициализируется автоматически при первом чтении
 
   // --- BLE ---
+  commands = xQueueCreate(8, sizeof(Command));
+  if (!commands) return;
   BLEDevice::init(DEVICE_NAME);
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
 
   BLEService* pService = pServer->createService(SERVICE_UUID);
-  
+
   // Характеристика для отправки данных (ESP → Телефон)
   pTxCharacteristic = pService->createCharacteristic(
     CHAR_TX_UUID,
     BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
   );
-  pTxCharacteristic->addDescriptor(new BLE2902());
-  
+  subscription = new BLE2902();
+  pTxCharacteristic->addDescriptor(subscription);
+
   // Характеристика для приема команд (Телефон → ESP)
   pRxCharacteristic = pService->createCharacteristic(
     CHAR_RX_UUID,
     BLECharacteristic::PROPERTY_WRITE
   );
   pRxCharacteristic->setCallbacks(new MyRxCallbacks());
-  
+
   pService->start();
 
   BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
   pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
   pAdvertising->start();
 
   Serial.println("ESP32-PZEM запущена. Ожидание подключения...");
@@ -193,55 +182,39 @@ void setup() {
 
 // ==================== LOOP ====================
 void loop() {
-  // Обработка физической кнопки (каждый цикл)
   handleButton();
-
-  // Отправка данных каждые 6 секунд
-  static unsigned long lastSend = 0;
-  const unsigned long INTERVAL = 6000;
-
-  if (millis() - lastSend >= INTERVAL) {
-    lastSend = millis();
-
-    // --- Чтение PZEM (только напряжение и ток) ---
-    float voltage = pzem.voltage();
-    float current = pzem.current();
-    
-    // Проверка на ошибку чтения PZEM
-    if (isnan(voltage) || isnan(current)) {
-      Serial.println("Ошибка чтения PZEM!");
-      voltage = 0.0;
-      current = 0.0;
-    }
-
-    // --- Чтение температуры DS18B20 ---
-    sensors.requestTemperatures();
-    float temperature = sensors.getTempCByIndex(0);
-    if (isnan(temperature) || temperature == -127.0) {
-      Serial.println("Ошибка чтения DS18B20!");
-      temperature = 0.0;
-    }
-
-    // --- Время работы (uptime) в секундах ---
-    unsigned long uptime = millis() / 1000;
-
-    // --- Формирование payload ---
-    // Формат: voltage,current,temperature,uptime
-    // Разделитель — запятая ВНУТРИ кавычек, без пробелов!
-    String payload = String(voltage, 2) + "," +
-                     String(current, 3) + "," +
-                     String(temperature, 1) + "," +
-                     String(uptime);
-
-    Serial.println("Данные: " + payload);
-
-    // --- Отправка через BLE ---
-    if (deviceConnected) {
-      pTxCharacteristic->setValue(payload.c_str());
-      pTxCharacteristic->notify();
-    } else {
-      Serial.println("Нет клиента, сохраняю в буфер");
-      addToBuffer(payload);
-    }
+  Command cmd;
+  if (deviceConnected && xQueueReceive(commands, &cmd, 0) == pdTRUE) {
+    if (cmd == OPEN_CIRCUIT) setRelay(false);
+    reportRelay();
   }
+
+  static uint32_t lastSample = 0, lastNotify = 0;
+  static bool converting = false;
+  static uint32_t conversionStarted = 0;
+  if (!converting && millis() - lastSample >= 5250) {
+    sensors.requestTemperatures();
+    conversionStarted = millis();
+    converting = true;
+  }
+  if (converting && millis() - conversionStarted >= 750) {
+    converting = false;
+    lastSample = millis();
+    Sample sample = {lastSample, pzem.voltage(), pzem.current(), pzem.power(),
+                     sensors.getTempCByIndex(0), pzem.energy()};
+    pending[head] = sample;
+    head = (head + 1) % HISTORY_SIZE;
+    if (count < HISTORY_SIZE) ++count;
+  }
+
+  // Wait for CCCD subscription. Never block the BLE connection callback.
+  if (count && subscribed() && millis() - lastNotify >= 120) {
+    lastNotify = millis();
+    uint8_t frame[20];
+    encodeSample(pending[(head + HISTORY_SIZE - count) % HISTORY_SIZE], lastNotify, frame);
+    pTxCharacteristic->setValue(frame, sizeof(frame));
+    pTxCharacteristic->notify();
+    --count;
+  }
+  delay(5);
 }

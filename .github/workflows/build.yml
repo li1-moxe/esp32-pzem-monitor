@@ -1,0 +1,23 @@
+name: Build ESP32-S3
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install platformio==6.2.0
+      - run: g++ -std=c++11 -Iinclude checks/telemetry.cpp -o /tmp/check && /tmp/check
+      - run: pio run -e esp32-s3-devkitc-1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-s3-pzem
+          path: .pio/build/esp32-s3-devkitc-1/*.bin
+          if-no-files-found: error
