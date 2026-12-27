@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <Preferences.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -40,8 +41,11 @@ DallasTemperature sensors(&oneWire);
 RTC_DS3231 rtc;
 
 // ==================== РЕЛЕ И КНОПКА ====================
-bool relayState = false;           // false = выключено, true = включено
-#define RELAY_ACTIVE_LOW true      // Если реле активизируется по LOW (как у большинства модулей)
+RelayControl relay;
+Preferences prefs;
+bool storageReady = false;
+float voltage = NAN, current = NAN;
+uint32_t lastPoll = 0;
 #define BUTTON_DEBOUNCE_MS 50      // Антидребезг кнопки
 
 constexpr unsigned HISTORY_SIZE = 20;
@@ -64,7 +68,7 @@ class MyServerCallbacks : public BLEServerCallbacks {
 class MyRxCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* characteristic) override {
     Command command = parseCommand(characteristic->getValue());
-    if (command == INVALID_COMMAND) return;
+    if (command.action == INVALID_COMMAND) return;
     xQueueSend(commands, &command, 0);
   }
 };
@@ -75,19 +79,47 @@ bool subscribed() {
 
 void reportRelay() {
   if (!subscribed()) return;
-  pTxCharacteristic->setValue(relayState ? "RELAY:ON" : "RELAY:OFF");
+  uint8_t frame[13];
+  relay.encode(frame);
+  pTxCharacteristic->setValue(frame, sizeof(frame));
   pTxCharacteristic->notify();
 }
 
-// ==================== УПРАВЛЕНИЕ РЕЛЕ ====================
-void setRelay(bool state) {
-  relayState = state;
-  if (RELAY_ACTIVE_LOW) {
-    digitalWrite(RELAY_PIN, state ? LOW : HIGH);
+void driveRelay() {
+  digitalWrite(RELAY_PIN, relayHigh(relay.closed) ? HIGH : LOW);
+}
+
+// Only the Arduino loop reads the PZEM, writes flash or drives GPIO.
+void checkLimits() {
+  relay.check(current, voltage, storageReady);
+  driveRelay();
+}
+
+void pollMeter() {
+  lastPoll = millis();
+  voltage = pzem.voltage();
+  current = isfinite(voltage) ? pzem.current() : NAN;
+  checkLimits();
+}
+
+void requestRelay(bool close) {
+  if (close) pollMeter();
+  relay.request(close);
+  driveRelay();
+  reportRelay();
+}
+
+void saveLimit(const Command &cmd) {
+  bool isCurrent = cmd.action == SET_CURRENT;
+  uint32_t &limit = isCurrent ? relay.ma : relay.cv;
+  if (!storageReady || limit == cmd.value) return;
+  const char *key = isCurrent ? "ma" : "cv";
+  if (prefs.putUInt(key, cmd.value) == sizeof(uint32_t)) {
+    limit = cmd.value;
   } else {
-    digitalWrite(RELAY_PIN, state ? HIGH : LOW);
+    storageReady = false;
   }
-  Serial.printf("Реле: %s\n", state ? "ВКЛ" : "ВЫКЛ");
+  checkLimits();  // A lower threshold applies to the latest measurement immediately.
 }
 
 // ==================== ОБРАБОТКА ФИЗИЧЕСКОЙ КНОПКИ ====================
@@ -102,22 +134,30 @@ void handleButton() {
   if (level != stable && millis() - changed >= BUTTON_DEBOUNCE_MS) {
     stable = level;
     if (stable == LOW) {
-      setRelay(!relayState);
-      reportRelay();
+      requestRelay(!relay.closed);
     }
   }
 }
 
 // ==================== SETUP ====================
 void setup() {
-  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
   pinMode(RELAY_PIN, OUTPUT);
+  driveRelay();
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n=== ESP32-PZEM Запуск ===");
 
   // --- Инициализация пинов ---
-  setRelay(false);  // Реле выключено при старте
+  storageReady = prefs.begin("pzem-limits", false);
+  if (storageReady) {
+    if (prefs.isKey("ma")) relay.ma = prefs.getUInt("ma", UINT32_MAX);
+    if (prefs.isKey("cv")) relay.cv = prefs.getUInt("cv", UINT32_MAX);
+    if (relay.ma > MAX_MA || relay.cv > MAX_CV) {
+      relay.ma = relay.cv = 0;
+      storageReady = false;
+    }
+  }
+  checkLimits();
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
@@ -180,9 +220,19 @@ void loop() {
   handleButton();
   Command cmd;
   if (deviceConnected && xQueueReceive(commands, &cmd, 0) == pdTRUE) {
-    if (cmd == OPEN_CIRCUIT) setRelay(false);
-    if (cmd == CLOSE_CIRCUIT) setRelay(true);
-    reportRelay();
+    if (cmd.action == OPEN_CIRCUIT || cmd.action == CLOSE_CIRCUIT) {
+      requestRelay(cmd.action == CLOSE_CIRCUIT);
+    } else {
+      if (cmd.action == SET_CURRENT || cmd.action == SET_VOLTAGE) saveLimit(cmd);
+      reportRelay();
+    }
+  }
+
+  // Local cutoff runs independently of the phone and six-second chart cadence.
+  if (millis() - lastPoll >= 300) {
+    Reason previous = relay.blocked;
+    pollMeter();
+    if (previous != relay.blocked) reportRelay();
   }
 
   static uint32_t lastSample = 0, lastNotify = 0;
@@ -196,7 +246,7 @@ void loop() {
   if (converting && millis() - conversionStarted >= 750) {
     converting = false;
     lastSample = millis();
-    Sample sample = {lastSample, pzem.voltage(), pzem.current(), pzem.power(),
+    Sample sample = {lastSample, voltage, current, pzem.power(),
                      sensors.getTempCByIndex(0), pzem.energy()};
     pending[head] = sample;
     head = (head + 1) % HISTORY_SIZE;
