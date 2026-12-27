@@ -1,4 +1,4 @@
-#include "telemetry.h"
+#include "history.h"
 #include "relay.h"
 #include <cassert>
 #include <cstring>
@@ -12,14 +12,46 @@ int main() {
   assert(parseCommand("").action == INVALID_COMMAND);
   uint8_t data[20];
   Sample sample{1234, 230.5f, 1.234f, 275.4f, -5.2f, 123.456f};
-  encodeSample(sample, 7234, data);
-  const uint8_t expected[] = {0x50,0x33,0x70,0x17,0,0,0x0a,0x5a,0xd2,0x04,0,
+  encodeSample(sample, data);
+  const uint8_t expected[] = {0x50,0x35,0xd2,0x04,0,0,0x0a,0x5a,0xd2,0x04,0,
                               0xc2,0x0a,0,0xcc,0xff,0x40,0xe2,0x01,0};
   assert(memcmp(data, expected, sizeof(data)) == 0);
-  encodeSample({UINT32_MAX - 100, NAN, NAN, NAN, -127.f, NAN}, 99, data);
-  assert(data[2] == 200 && data[3] == 0);
+  encodeSample({UINT32_MAX - 100, NAN, NAN, NAN, -127.f, NAN}, data);
+  assert(data[2] == 155 && data[3] == 255);
   for (int i = 6; i < 20; ++i)
     assert(data[i] == (i == 14 ? 0 : i == 15 ? 0x80 : 0xff));
+
+  SampleHistory history;
+  const uint64_t boot = 0x1122334455667788ULL;
+  const uint64_t now = 0x100000055ULL;
+  assert(history.next(boot, now, data) == 20 && data[0] == 'H' && data[18] == 0);
+  assert(history.next(boot, now, data) == 2 && data[0] == 'E');
+  for (uint32_t i = 1; i <= 80; ++i) {
+    sample.takenAt = i;
+    history.append(sample);
+    assert(history.next(boot, now, data) == 20 && data[0] == 'P');
+  }
+  history.subscribe();
+  assert(history.next(boot, now, data) == 20);
+  const uint8_t header[] = {'H','5',0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,
+                            0x55,0,0,0,1,0,0,0,64,0};
+  assert(!memcmp(data, header, sizeof(header)));
+  for (int i = 17; i <= 80; ++i) {
+    assert(history.next(boot, now, data) == 20 && data[0] == 'P' && data[2] == i);
+    if (i == 20) {
+      sample.takenAt = 81;
+      history.append(sample);
+    }
+  }
+  assert(history.next(boot, now, data) == 2 && data[0] == 'E');
+  assert(history.next(boot, now, data) == 20 && data[2] == 81);
+  assert(history.next(boot, now, data) == 0);
+  history.subscribe();
+  assert(history.next(boot, now, data) == 20 && data[0] == 'H');
+  assert(history.next(boot, now, data) == 20 && data[2] == 18);
+  history.subscribe();
+  assert(history.next(boot, now, data) == 20 && data[0] == 'H');
+  assert(history.next(boot, now, data) == 20 && data[2] == 18);
 
   assert(!relayHigh(false) && relayHigh(true));
   for (auto bad : {"I:", "I:0", "V:-1", "I:100001", "V:26001", "V:12.3", "V:123456789"})

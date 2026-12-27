@@ -9,7 +9,9 @@
 #include <DallasTemperature.h>
 #include <Wire.h>
 #include <RTClib.h>
-#include "telemetry.h"
+#include <esp_timer.h>
+#include <esp_system.h>
+#include "history.h"
 #include "relay.h"
 
 // ==================== ПИНЫ ====================
@@ -48,12 +50,13 @@ float voltage = NAN, current = NAN;
 uint32_t lastPoll = 0;
 #define BUTTON_DEBOUNCE_MS 50      // Антидребезг кнопки
 
-constexpr unsigned HISTORY_SIZE = 20;
-Sample pending[HISTORY_SIZE];
-unsigned head = 0, count = 0;
+SampleHistory history;
+uint64_t bootId;
+volatile uint32_t connectionEpoch = 0;
 
 class MyServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
+    ++connectionEpoch;
     deviceConnected = true;
   }
 
@@ -185,6 +188,7 @@ void setup() {
   commands = xQueueCreate(8, sizeof(Command));
   if (!commands) return;
   BLEDevice::init(DEVICE_NAME);
+  bootId = (uint64_t(esp_random()) << 32) | esp_random();
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
 
@@ -235,7 +239,7 @@ void loop() {
     if (previous != relay.blocked) reportRelay();
   }
 
-  static uint32_t lastSample = 0, lastNotify = 0;
+  static uint32_t lastSample = 0;
   static bool converting = false;
   static uint32_t conversionStarted = 0;
   if (!converting && millis() - lastSample >= 5250) {
@@ -245,22 +249,31 @@ void loop() {
   }
   if (converting && millis() - conversionStarted >= 750) {
     converting = false;
-    lastSample = millis();
+    lastSample = uint32_t(esp_timer_get_time() / 1000);
     Sample sample = {lastSample, voltage, current, pzem.power(),
                      sensors.getTempCByIndex(0), pzem.energy()};
-    pending[head] = sample;
-    head = (head + 1) % HISTORY_SIZE;
-    if (count < HISTORY_SIZE) ++count;
+    history.append(sample);
   }
 
-  // Wait for CCCD subscription. Never block the BLE connection callback.
-  if (count && subscribed() && millis() - lastNotify >= 120) {
+  // CCCD can remain enabled while Android suspends the receiver. Each new
+  // connection gets a fresh snapshot, even after a very fast reconnect.
+  static bool streaming = false;
+  static uint32_t epoch = 0, lastNotify = 0;
+  if (!subscribed()) {
+    streaming = false;
+  } else if (!streaming || epoch != connectionEpoch) {
+    epoch = connectionEpoch;
+    streaming = true;
+    history.subscribe();
+    lastNotify = millis();
+  } else if (millis() - lastNotify >= 60) {
     lastNotify = millis();
     uint8_t frame[20];
-    encodeSample(pending[(head + HISTORY_SIZE - count) % HISTORY_SIZE], lastNotify, frame);
-    pTxCharacteristic->setValue(frame, sizeof(frame));
-    pTxCharacteristic->notify();
-    --count;
+    unsigned size = history.next(bootId, esp_timer_get_time() / 1000, frame);
+    if (size) {
+      pTxCharacteristic->setValue(frame, size);
+      pTxCharacteristic->notify();
+    }
   }
   delay(5);
 }

@@ -3,13 +3,13 @@
 #include <stdint.h>
 #include <math.h>
 
-// P3 fits one ATT notification even with the default MTU of 23.
+// P5 fits one ATT notification even with the default MTU of 23.
 struct Sample {
   uint32_t takenAt;
   float voltage, current, power, temperature, energy;
 };
 
-inline void putLE(uint8_t *out, uint32_t value, unsigned size) {
+inline void putLE(uint8_t *out, uint64_t value, unsigned size) {
   while (size--) {
     *out++ = value & 0xff;
     value >>= 8;
@@ -20,10 +20,10 @@ inline uint32_t scaled(float value, float scale) {
   return isfinite(value) && value >= 0 ? (uint32_t)lroundf(value * scale) : UINT32_MAX;
 }
 
-inline void encodeSample(const Sample &sample, uint32_t now, uint8_t (&out)[20]) {
+inline void encodeSample(const Sample &sample, uint8_t (&out)[20]) {
   out[0] = 'P';
-  out[1] = '3';
-  putLE(out + 2, now - sample.takenAt, 4);            // age, ms
+  out[1] = '5';
+  putLE(out + 2, sample.takenAt, 4);                  // uptime, ms (low 32 bits)
   putLE(out + 6, scaled(sample.voltage, 100), 2);    // 0.01 V
   putLE(out + 8, scaled(sample.current, 1000), 3);   // mA
   putLE(out + 11, scaled(sample.power, 10), 3);      // 0.1 W
