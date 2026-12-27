@@ -1,0 +1,60 @@
+name: Publish verified v0.5
+on:
+  push:
+    branches: [publish-v0.5]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'li1-moxe/esp32-pzem-monitor' && github.ref == 'refs/heads/publish-v0.5'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 79fbc3d1e9840540b829409f3749ab6bf783fab1
+          persist-credentials: false
+      - name: Verify the exact successful build and prepare release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: li1-moxe/esp32-pzem-monitor
+          SOURCE: 79fbc3d1e9840540b829409f3749ab6bf783fab1
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          gh api "repos/$GH_REPO/actions/runs/52160564660" > "$RUNNER_TEMP/run.json"
+          jq -e --arg sha "$SOURCE" --arg repo "$GH_REPO" '.conclusion == "success" and .head_repository.full_name == $repo and .head_sha == $sha and .head_branch == "pzem-0.5" and .path == ".github/workflows/build.yml"' "$RUNNER_TEMP/run.json"
+          mkdir -p "$RUNNER_TEMP/v05"
+          git archive --format=zip --prefix=ESP32-PZEM-0.5/ -o "$RUNNER_TEMP/v05/ESP32-PZEM-0.5-source.zip" HEAD
+          cd "$RUNNER_TEMP/v05"
+          gh api "repos/$GH_REPO/actions/artifacts/17995862484/zip" > ../build.zip
+          echo "ea6eaa23a970240ef748ba88c0767e5503d0352fa5fffc87f2c29fd2b1aab618  ../build.zip" | sha256sum -c -
+          unzip -Z1 ../build.zip
+          unzip -p ../build.zip 'firmware.bin' > ESP32-S3-PZEM-0.5-app.bin
+          test -s ESP32-S3-PZEM-0.5-app.bin
+          test "$(od -An -tx1 -N1 ESP32-S3-PZEM-0.5-app.bin | tr -d " ")" = e9
+          unzip -tq ESP32-PZEM-0.5-source.zip
+          sha256sum ESP32-S3-PZEM-0.5-app.bin ESP32-PZEM-0.5-source.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Publish v0.5 as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: li1-moxe/esp32-pzem-monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/v05"
+          cat > ../notes.md <<'END_NOTES'
+          Для ESP32-S3-DevKitC-1 из проекта с 16 МБ flash и OPI PSRAM. Используйте вместе с [PZEM Monitor 0.5 для Android](https://github.com/li1-moxe/pzem-app/releases/tag/v0.5).
+          
+          - В ОЗУ сохраняются последние 64 замера с шагом около шести секунд. После подключения плата повторно передаёт историю. Графики охватывают последние шесть минут. При перезапуске платы буфер очищается.
+          - Пороги тока и напряжения задаются независимо и сохраняются в NVS. По умолчанию оба не заданы. При превышении заданного порога или потере необходимых показаний реле размыкается. Повторное включение выполняется вручную после устранения причины.
+          - По сравнению с 0.3 изменена полярность GPIO 5. При старте и по команде размыкания выставляется LOW, при замыкании HIGH. Физическая кнопка остаётся на GPIO 6.
+          
+          **Установка.** Откройте ESP32-PZEM-0.5-source.zip в PlatformIO и выберите порт своей платы. ESP32-S3-PZEM-0.5-app.bin содержит только раздел приложения. Для пустой платы используйте проект PlatformIO.
+          
+          **Важно.** Проверка выполнена программно и на симуляции. Проверьте фактическое состояние контактов при старте и обе команды на низковольтном стенде с отсоединёнными сетью и нагрузкой. Обратной связи о положении контактов нет. BLE работает без сопряжения. Другие BLE-клиенты поблизости могут управлять реле и менять пороги. Программное отключение не заменяет аппаратную защиту.
+          END_NOTES
+          gh release create v0.5 --target 79fbc3d1e9840540b829409f3749ab6bf783fab1 --latest --title 'ESP32-S3 PZEM 0.5 • История замеров и пороги реле' --notes-file ../notes.md ESP32-S3-PZEM-0.5-app.bin ESP32-PZEM-0.5-source.zip SHA256SUMS
