@@ -39,13 +39,13 @@ int main() {
   r.request(true);
   assert(!r.closed);
   r.check(0, 230, true);
-  assert(!r.closed && r.blocked == OK && r.trip == OVER_CURRENT);
+  assert(!r.closed && r.blocked == LIMITS_CLEAR && r.trip == OVER_CURRENT);
   uint8_t status[13];
   r.encode(status);
   const uint8_t reply[] = {'R','4',0,0,1,0xd2,4,0,0,0xa8,0x61,0,0};
   assert(!memcmp(status, reply, sizeof(status)));
   r.request(true);
-  assert(r.closed && r.trip == OK);
+  assert(r.closed && r.trip == LIMITS_CLEAR);
   r.check(0, 250.01f, true);
   assert(!r.closed && r.trip == OVER_VOLTAGE);
   r.check(0, NAN, true);

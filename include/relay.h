@@ -33,30 +33,30 @@ inline Command parseCommand(const std::string &value) {
   return {INVALID_COMMAND, 0};
 }
 
-enum Reason : uint8_t { OK = 0, OVER_CURRENT, OVER_VOLTAGE, NO_SENSOR, STORAGE_ERROR };
+enum Reason : uint8_t { LIMITS_CLEAR = 0, OVER_CURRENT, OVER_VOLTAGE, NO_SENSOR, STORAGE_ERROR };
 
 struct RelayControl {
   uint32_t ma = 0, cv = 0;  // unset until explicitly configured
   bool closed = false;
-  Reason blocked = OK, trip = OK;
+  Reason blocked = LIMITS_CLEAR, trip = LIMITS_CLEAR;
 
   void check(float current, float voltage, bool storageReady) {
-    Reason reason = OK;
+    Reason reason = LIMITS_CLEAR;
     if (!storageReady) reason = STORAGE_ERROR;
     else if ((ma && (!isfinite(current) || current < 0)) ||
              (cv && (!isfinite(voltage) || voltage < 0))) reason = NO_SENSOR;
     else if (ma && scaled(current, 1000) > ma) reason = OVER_CURRENT;
     else if (cv && scaled(voltage, 100) > cv) reason = OVER_VOLTAGE;
     blocked = reason;
-    if (closed && blocked != OK) {
+    if (closed && blocked != LIMITS_CLEAR) {
       closed = false;
       trip = reason;
     }
   }
 
   void request(bool close) {
-    closed = close && blocked == OK;
-    if (closed) trip = OK;
+    closed = close && blocked == LIMITS_CLEAR;
+    if (closed) trip = LIMITS_CLEAR;
   }
 
   void encode(uint8_t (&out)[13]) const {
