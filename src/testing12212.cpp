@@ -80,10 +80,10 @@ bool subscribed() {
   return deviceConnected && subscription->getNotifications();
 }
 
-void reportRelay() {
+void reportRelay(bool resetReply = false) {
   if (!subscribed()) return;
   uint8_t frame[13];
-  relay.encode(frame);
+  relay.encode(frame, resetReply);
   pTxCharacteristic->setValue(frame, sizeof(frame));
   pTxCharacteristic->notify();
 }
@@ -225,7 +225,17 @@ void loop() {
   Command cmd;
   if (deviceConnected && xQueueReceive(commands, &cmd, 0) == pdTRUE) {
     if (cmd.action == OPEN_CIRCUIT || cmd.action == CLOSE_CIRCUIT) {
-      requestRelay(cmd.action == CLOSE_CIRCUIT);
+      if (cmd.action == CLOSE_CIRCUIT && relay.trip != LIMITS_CLEAR) {
+        reportRelay();
+      } else {
+        requestRelay(cmd.action == CLOSE_CIRCUIT);
+      }
+    } else if (cmd.action == RESET_TRIP) {
+      if (!relay.closed) {
+        pollMeter();
+        relay.resetTrip();
+      }
+      reportRelay(true);
     } else {
       if (cmd.action == SET_CURRENT || cmd.action == SET_VOLTAGE) saveLimit(cmd);
       reportRelay();

@@ -1,7 +1,7 @@
 name: Build ESP32-S3
 on:
   push:
-    branches: [main, pzem-0.5]
+    branches: [main, pzem-0.5, pzem-0.6]
   workflow_dispatch:
 permissions:
   contents: read

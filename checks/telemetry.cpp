@@ -5,6 +5,9 @@
 
 int main() {
   assert(parseCommand("STATUS").action == QUERY_RELAY);
+  assert(parseCommand("RESET_TRIP").action == RESET_TRIP);
+  assert(parseCommand("RESET_TRIP:1").action == INVALID_COMMAND);
+  assert(parseCommand("RESET").action == INVALID_COMMAND);
   assert(parseCommand("RELAY_OFF").action == OPEN_CIRCUIT);
   assert(parseCommand("RELAY_ON").action == CLOSE_CIRCUIT);
   assert(parseCommand("RELAY_TOGGLE").action == INVALID_COMMAND);
@@ -90,4 +93,36 @@ int main() {
   r.check(0, 220, false);
   r.request(true);
   assert(!r.closed && r.blocked == STORAGE_ERROR);
+
+  // Loss of the meter after an overcurrent must keep both the trip and the lock.
+  RelayControl u;
+  u.ma = 100;
+  u.cv = 24500;
+  u.check(0, 230, true);
+  u.request(true);
+  u.resetTrip();
+  assert(u.closed);
+  u.check(0.24f, 230, true);
+  assert(!u.closed && u.trip == OVER_CURRENT);
+  for (auto reason : {OVER_CURRENT, NO_SENSOR, OVER_VOLTAGE, STORAGE_ERROR}) {
+    if (reason == NO_SENSOR) u.check(NAN, NAN, true);
+    if (reason == OVER_VOLTAGE) u.check(0, 250, true);
+    if (reason == STORAGE_ERROR) u.check(0, 230, false);
+    u.resetTrip();
+    assert(!u.closed && u.trip == OVER_CURRENT && u.blocked == reason);
+    u.request(true);
+    assert(!u.closed && u.ma == 100 && u.cv == 24500);
+  }
+  u.check(0, 230, true);
+  u.resetTrip();
+  u.resetTrip();
+  u.encode(status, true);
+  const uint8_t ack[] = {'A','6',0,0,0,100,0,0,0,0xb4,0x5f,0,0};
+  assert(!memcmp(status, ack, sizeof(status)));
+  assert(!u.closed && !u.blocked && !u.trip);
+  u.request(true);
+  assert(u.closed);
+  u.check(0, 250, true);
+  u.resetTrip();
+  assert(!u.closed && u.trip == OVER_VOLTAGE);
 }

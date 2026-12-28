@@ -3,7 +3,7 @@
 #include <string>
 #include "telemetry.h"
 
-enum Action { QUERY_RELAY, OPEN_CIRCUIT, CLOSE_CIRCUIT, SET_CURRENT, SET_VOLTAGE, INVALID_COMMAND };
+enum Action { QUERY_RELAY, OPEN_CIRCUIT, CLOSE_CIRCUIT, SET_CURRENT, SET_VOLTAGE, RESET_TRIP, INVALID_COMMAND };
 struct Command {
   Action action;
   uint32_t value;
@@ -17,6 +17,7 @@ inline bool relayHigh(bool closed) { return closed; }
 
 inline Command parseCommand(const std::string &value) {
   if (value == "STATUS") return {QUERY_RELAY, 0};
+  if (value == "RESET_TRIP") return {RESET_TRIP, 0};
   if (value == "RELAY_OFF") return {OPEN_CIRCUIT, 0};
   if (value == "RELAY_ON") return {CLOSE_CIRCUIT, 0};
   if (value.size() >= 3 && value.size() <= 8 && value[1] == ':' &&
@@ -59,8 +60,15 @@ struct RelayControl {
     if (closed) trip = LIMITS_CLEAR;
   }
 
-  void encode(uint8_t (&out)[13]) const {
-    out[0] = 'R'; out[1] = '4'; out[2] = closed;
+  // Only clear a past trip. The output, protection and limits never change here.
+  void resetTrip() {
+    if (!closed && blocked == LIMITS_CLEAR) trip = LIMITS_CLEAR;
+  }
+
+  void encode(uint8_t (&out)[13], bool resetReply = false) const {
+    out[0] = resetReply ? 'A' : 'R';
+    out[1] = resetReply ? '6' : '4';
+    out[2] = closed;
     out[3] = blocked; out[4] = trip;
     putLE(out + 5, ma, 4);
     putLE(out + 9, cv, 4);
